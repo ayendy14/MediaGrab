@@ -789,17 +789,49 @@ function Pick-Folder($box, $owner) {
 $Browse.Add_Click({ Pick-Folder $U.Dir $F })
 
 function Use-Match($m) { $S.Target = "https://www.youtube.com/watch?v=$($m.Id)"; $S.Len = Format-Len $m.Dur; Set-Hints }
-function Match-Text($m) { "$($m.Title)$(if ($m.Channel) { "  -  $($m.Channel)" })  ($(Format-Len $m.Dur))" }
+function Match-Text($m) { "$($m.Title)$(if ($m.Channel) { "  -  $($m.Channel)" })$(if ($m.Dur) { "  ($(Format-Len $m.Dur))" })" }
 # File name for a search result: "Artist - Song" when the title does not already say who it is by
 function Song-Name($m) { if ($m.Channel -and $m.Title -notmatch ' - ') { "$($m.Channel) - $($m.Title)" } else { $m.Title } }
 # Spotify: picks one of the YouTube results (shown in the match box, ticked in its list)
 function Select-Match($i) {
     $m = $S.Found[$i]
     $U.Pick.Text = Match-Text $m
-    if ($S.Kind -eq 'search') { $S.Name = Song-Name $m; $U.Pic.Crop = $true; $U.Pic.LoadUrl("https://i.ytimg.com/vi/$($m.Id)/hqdefault.jpg") }
+    if ($S.Kind -eq 'search') {
+        $S.Name = Song-Name $m; $U.Pic.Crop = $true; $U.Pic.LoadUrl("https://i.ytimg.com/vi/$($m.Id)/hqdefault.jpg")
+        if (-not $m.Dur -or -not $m.Channel) { Start-Detail $i }   # quick search results often lack artist and length
+    }
     foreach ($it in $PickMenu.Items) { $it.Checked = $it.Tag -eq $i }
     Use-Match $m
 }
+
+# Fetches artist and length of one search result in the background, then updates the box and file name
+function Start-Detail($i) {
+    if ($S.Detail) { try { if (-not $S.Detail.P.HasExited) { $S.Detail.P.Kill() } } catch { $Error.RemoveAt(0) } }
+    try { $run = Start-YtDlp "--no-playlist --print `"%(duration)s|%(artist,creator,channel,uploader)s`" `"https://www.youtube.com/watch?v=$($S.Found[$i].Id)`"" }
+    catch { $Error.RemoveAt(0); return }
+    $S.Detail = @{ Index = $i; P = $run.P; Out = $run.P.StandardOutput.ReadToEndAsync(); Err = $run.Err; Start = Get-Date }
+    $DetailTimer.Start()
+}
+$DetailTimer = New-Object Windows.Forms.Timer -Property @{ Interval = 300 }
+$DetailTimer.Add_Tick({
+    $d = $S.Detail
+    if (-not $d -or -not $S.Found) { $DetailTimer.Stop(); return }
+    if (-not ($d.Out.IsCompleted -and $d.Err.IsCompleted)) {
+        if (((Get-Date) - $d.Start).TotalSeconds -gt 30) { try { $d.P.Kill() } catch { $Error.RemoveAt(0) }; $S.Detail = $null; $DetailTimer.Stop() }
+        return
+    }
+    $DetailTimer.Stop(); $S.Detail = $null
+    $line = @($d.Out.Result -split "`r?`n" | Where-Object { $_ })[0]
+    if (-not $line) { Log "No details for search result $($d.Index): $(Get-YtError $d.Err)"; return }
+    $dur, $artist = $line -split '\|', 2
+    $m = $S.Found[$d.Index]
+    if (-not $m.Dur -and ($dur -as [double])) { $m.Dur = $dur -as [double] }
+    if (-not $m.Channel -and $artist -and $artist -ne 'NA') { $m.Channel = ($artist -split ',')[0].Trim() -replace ' - Topic$' }
+    $PickMenu.Items[$d.Index].Text = Match-Text $m
+    if (($PickMenu.Items | Where-Object { $_.Checked }).Tag -eq $d.Index) {   # still the chosen one
+        $U.Pick.Text = Match-Text $m; $S.Name = Song-Name $m; $S.Len = Format-Len $m.Dur; Set-Hints
+    }
+})
 
 # Sets a tag inside the file (used for Spotify title / artist / album)
 function Meta-Arg($field, $value) {
@@ -1071,7 +1103,7 @@ function Show-Dialog([switch]$Search) {
     $S.Stage = 'setup'
     $Load.Start()
     [void]$F.ShowDialog()
-    $Load.Stop(); $Poll.Stop(); Stop-UrlRead
+    $Load.Stop(); $Poll.Stop(); $DetailTimer.Stop(); $S.Detail = $null; Stop-UrlRead
     if ($S.Started) { Show-Downloads }
 }
 
@@ -1372,6 +1404,10 @@ if ($env:MEDIAGRAB_SELFTEST) {
             Check ($U.Pick.Visible -and $U.Pick.TextFits() -and $U.Go.Enabled -and $S.Target) "Search results: $($S.Found.Count), chosen '$($U.Pick.Text)', file name '$($S.Name)'"
             Check ($S.Name -match 'Never Gonna Give You Up') "The file name comes from the chosen song: '$($S.Name)'"
         } else { Note $false "Search results: none ($($U.Info.Text))" }
+        $true }
+    Add-Step 'Artist and length of the chosen result' 40 {
+        if ($S.Detail) { return $false }
+        Note ($S.Name -like '*Rick Astley*' -and $U.Pick.Text -match '\(\d+:\d+\)') "After fetching details: box '$($U.Pick.Text)', file name '$($S.Name)'"
         Save-Shot $F 'download-search'; $F.DialogResult = 'Cancel'; $true }
     Add-Step 'The window closes' 5 { -not $F.Visible }
     Add-Step 'Copy a song name and press Ctrl+Alt+Y' 5 { Copy-Text 'Bohemian Rhapsody Queen'; Show-Downloads; Press $CtrlAltY; $true }
