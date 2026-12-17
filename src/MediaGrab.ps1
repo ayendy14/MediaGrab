@@ -3,7 +3,7 @@ param([string]$ExePath)
 # Runs from MediaGrab.exe. yt-dlp and ffmpeg are downloaded automatically on first run.
 # Keep this file plain ASCII: Windows PowerShell reads it without a byte-order mark.
 
-$Version = '1.0.1'
+$Version = '1.1.0'
 $App = "$env:LOCALAPPDATA\MediaGrab"
 New-Item $App -ItemType Directory -Force | Out-Null
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -733,6 +733,14 @@ $U.Pick  = Add-Ctl $FP MgPicker @{ Location = New-Object Drawing.Point($HX, $y);
 $PickMenu = New-Object Windows.Forms.ContextMenuStrip -Property @{ Font = $Fonts.Base; ShowCheckMargin = $true; ShowImageMargin = $false }
 if ($Dark) { $PickMenu.RenderMode = 'System'; $PickMenu.BackColor = $T.Card; $PickMenu.ForeColor = $T.Text }
 $U.Pick.Add_Click({ $PickMenu.Show($U.Pick, (New-Object Drawing.Point(0, $U.Pick.Height))) })
+# Song search: a box and a button in place of the title
+$sbW = ButtonW 'Search'
+$U.Query  = Add-Field $FP $HX $M ($HW - $sbW - (Px 8))
+$U.Search = Add-Button $FP 'Search' ($HX + $HW - $sbW) $M $sbW
+$U.Query.Parent.Visible = $false; $U.Search.Visible = $false
+$U.Query.Add_PreviewKeyDown({ if ($_.KeyCode -eq 'Return') { $_.IsInputKey = $true } })   # Enter searches (instead of Download)
+$U.Query.Add_KeyDown({ if ($_.KeyCode -eq 'Return') { $_.SuppressKeyPress = $true; Start-Search } })
+$U.Search.Add_Click({ Start-Search })
 $U.Url   = Add-Ctl $FP Label @{ Location = New-Object Drawing.Point($HX, $y); Size = New-Object Drawing.Size($HW, ($Fonts.Url.Height + (Px 4)))
     AutoEllipsis = $true; ForeColor = $T.Faint; Font = $Fonts.Url; UseMnemonic = $false }
 $InfoH = $U.Info.Height; $UrlTop = $U.Url.Top
@@ -770,6 +778,7 @@ function Set-Hints {
     [Hotkey]::Hint($U.End,   $(if ($C.EndTime) { $C.EndTime } elseif ($S.Len) { "end ($($S.Len))" } else { 'end' }))
     [Hotkey]::Hint($U.Dir,   $C.SaveDir)
     [Hotkey]::Hint($U.Name,  $(if ($C.FileName) { $C.FileName } elseif ($S.Name) { $S.Name } else { 'title' }))
+    [Hotkey]::Hint($U.Query, 'Song and artist, e.g. Yesterday Beatles')
 }
 $F.Add_VisibleChanged({ if ($F.Visible) { Set-Hints; $F.Activate() } })
 
@@ -780,11 +789,14 @@ function Pick-Folder($box, $owner) {
 $Browse.Add_Click({ Pick-Folder $U.Dir $F })
 
 function Use-Match($m) { $S.Target = "https://www.youtube.com/watch?v=$($m.Id)"; $S.Len = Format-Len $m.Dur; Set-Hints }
-function Match-Text($m) { "$($m.Title)  ($(Format-Len $m.Dur))" }
+function Match-Text($m) { "$($m.Title)$(if ($m.Channel) { "  -  $($m.Channel)" })  ($(Format-Len $m.Dur))" }
+# File name for a search result: "Artist - Song" when the title does not already say who it is by
+function Song-Name($m) { if ($m.Channel -and $m.Title -notmatch ' - ') { "$($m.Channel) - $($m.Title)" } else { $m.Title } }
 # Spotify: picks one of the YouTube results (shown in the match box, ticked in its list)
 function Select-Match($i) {
     $m = $S.Found[$i]
     $U.Pick.Text = Match-Text $m
+    if ($S.Kind -eq 'search') { $S.Name = Song-Name $m; $U.Pic.Crop = $true; $U.Pic.LoadUrl("https://i.ytimg.com/vi/$($m.Id)/hqdefault.jpg") }
     foreach ($it in $PickMenu.Items) { $it.Checked = $it.Tag -eq $i }
     Use-Match $m
 }
@@ -832,7 +844,7 @@ function Start-Download {
 $U.Go.Add_Click({ Start-Download })
 
 # ---- Filling in the download window: setup -> link -> details (all without freezing the window) ----
-$Fields = '--print "%(id)s|%(duration)s|%(title)s"'
+$Fields = '--print "%(id)s|%(duration)s|%(channel,uploader)s|%(title)s"'
 function Get-Meta($html, $name) { [Net.WebUtility]::HtmlDecode([regex]::Match($html, "$name`" content=`"([^`"]*)").Groups[1].Value) }
 
 # Shows what went wrong in the open window
@@ -895,12 +907,42 @@ function Read-SpotifyPage($html) {
     $img = Get-Meta $html 'og:image'
     if ($img) { $U.Pic.LoadUrl($img) }
 }
-# Starts looking up a link from the browser or the clipboard
+# Song search by name: shows the search box (and searches right away if $text is given)
+function Enter-Search($text, [switch]$NoLink) {
+    $Load.Stop(); $Poll.Stop()
+    $S.Kind = 'search'; $S.Url = $S.Target = $S.Found = $null; $S.Stage = 'search'
+    $U.Title.Visible = $false; $U.Query.Parent.Visible = $true; $U.Search.Visible = $true
+    $U.Url.Visible = $false; $U.Pick.Visible = $false; $U.Pic.ClearImage()
+    $U.Info.Height = $Fonts.Base.Height * 2 + (Px 4); $U.Info.ForeColor = $T.Sub
+    $U.Info.Text = if ($NoLink) { 'No video or song link found. Type a song name and artist to search YouTube Music:' } else { 'Type a song name and artist, then press Enter to search YouTube Music.' }
+    $U.Go.Fill = $T.YouTube; $U.Go.Hover = $T.YouTubeHover; $U.Go.Enabled = $false
+    $U.Query.Text = "$text"; [void]$U.Query.Focus(); $U.Query.SelectionStart = $U.Query.Text.Length
+    if ($text) { Start-Search }
+}
+function Start-Search {
+    $q = $U.Query.Text.Trim()
+    if (-not $q) { [void]$U.Query.Focus(); return }
+    Log "Search: $q"
+    $S.Query = $q; $S.Found = $null; $S.Target = $null
+    $U.Pick.Visible = $false; $U.Pic.ClearImage(); $U.Go.Enabled = $false
+    $U.Info.Height = $Fonts.Base.Height * 2 + (Px 4); $U.Info.ForeColor = $T.Sub
+    $U.Info.Text = "Searching YouTube Music for `"$q`"..."
+    $qq = $q -replace '"'
+    Start-Lookup "--flat-playlist -i --playlist-items 1:8 $Fields `"https://music.youtube.com/search?q=$([Uri]::EscapeDataString($qq))#songs`" `"ytsearch3:$qq`""
+}
+
+# Starts looking up a link from the browser or the clipboard; with no link, offers a song search
 function Use-Link($url) {
-    if (-not (Get-Kind $url)) { try { $url = "$([Windows.Forms.Clipboard]::GetText())".Trim() } catch { $Error.RemoveAt(0) } }   # no matching tab: try a copied link
+    $clip = ''
+    if (-not (Get-Kind $url)) { try { $clip = "$([Windows.Forms.Clipboard]::GetText())".Trim(); $url = $clip } catch { $Error.RemoveAt(0) } }   # no matching tab: try a copied link
     $kind = Get-Kind $url
     Log "Link: $(if ($kind) { "$kind $url" } else { 'none found' })"
-    if (-not $kind) { Show-Problem 'No video or song found' "Open a YouTube video or Spotify song in your browser, or copy its link, then press $($C.Hotkey) again." -Calm; return }
+    if (-not $kind) {
+        # copied text that looks like a song name (short, one line, not a web address): search for it
+        $name = if ($clip.Length -ge 2 -and $clip.Length -le 100 -and $clip -notmatch '[\r\n]' -and $clip -notmatch '^\w+://|^www\.') { $clip }
+        Enter-Search $name -NoLink:(-not $name)
+        return
+    }
     $S.Url = $S.Target = $url; $S.Kind = $kind
     $U.Url.Text = $url; $U.Pic.Crop = $kind -eq 'youtube'
     $U.Go.Fill  = if ($kind -eq 'spotify') { $T.Spotify } else { $T.YouTube }
@@ -928,6 +970,7 @@ $Load.Add_Tick({
             if ($S.SetupError) { Show-Problem 'Setup failed' 'Could not download yt-dlp and ffmpeg. Check your internet and try again.' $S.SetupError; $S.SetupError = $null; return }
             Start-Setup; return
         }
+        if ($S.WantSearch) { Enter-Search ''; return }
         $U.Info.Text = 'Reading the link from your browser...'
         Start-UrlRead; $S.Stage = 'url'; return
     }
@@ -970,18 +1013,26 @@ $Poll.Add_Tick({
     $Poll.Stop()
     $seen = @{}
     $S.Found = @($S.Meta.Result -split "`r?`n" | Where-Object { $_ } | ForEach-Object {
-        $id, $dur, $title = $_ -split '\|', 3; $dur = $dur -as [double]
-        [pscustomobject]@{ Id = $id; Dur = $dur; Title = $title; Diff = $(if ($dur -and $S.SpDur) { [math]::Abs($dur - $S.SpDur) } else { 1e9 }) }
+        $id, $dur, $ch, $title = $_ -split '\|', 4; $dur = $dur -as [double]
+        $ch = if ($ch -and $ch -ne 'NA') { $ch -replace ' - Topic$' }
+        [pscustomobject]@{ Id = $id; Dur = $dur; Channel = $ch; Title = $title; Diff = $(if ($dur -and $S.SpDur) { [math]::Abs($dur - $S.SpDur) } else { 1e9 }) }
     } | Where-Object { -not $seen[$_.Id] -and ($seen[$_.Id] = 1) })
     if (-not $S.Found) {
         $why = Get-YtError $S.MetaErr
+        if ($S.Kind -eq 'search') {
+            $U.Info.ForeColor = $T.Bad
+            $U.Info.Text = if ($why) { $why } else { "No songs found for `"$($S.Query)`". Try other words, e.g. the song and the artist." }
+            Log "Search found nothing: $($U.Info.Text)"; return
+        }
         Show-Problem $(if ($S.Kind -eq 'youtube') { 'Not available' } else { $U.Title.Text }) $(if ($why) { $why } else { 'Could not find this on YouTube.' }) $S.Url
         return
     }
     $best = @($S.Found | Where-Object { $_.Diff -le [double]$C.MatchTolerance })[0]    # first result with matching length
     if (-not $best) { $best = $S.Found | Sort-Object Diff | Select-Object -First 1 }
-    if ($S.Kind -eq 'spotify') {
-        $U.Info.Text = "Spotify $(Format-Len $S.SpDur)$($Dot)YouTube match:"
+    if ($S.Kind -eq 'search') { $best = $S.Found[0] }   # a search keeps YouTube Music's order
+    if ($S.Kind -in 'spotify', 'search') {
+        $U.Info.Height = $InfoH; $U.Info.ForeColor = $T.Sub
+        $U.Info.Text = if ($S.Kind -eq 'search') { "$($S.Found.Count) results$($Dot)click the box to pick another:" } else { "Spotify $(Format-Len $S.SpDur)$($Dot)YouTube match:" }
         $U.Url.Visible = $false; $U.Pick.Visible = $true
         $PickMenu.Items.Clear()
         for ($i = 0; $i -lt $S.Found.Count; $i++) {
@@ -996,17 +1047,19 @@ $Poll.Add_Tick({
         $U.Info.Text = "YouTube$($Dot)$($S.Len)"
         $U.Pic.LoadUrl("https://i.ytimg.com/vi/$($best.Id)/hqdefault.jpg")
     }
-    Log "Found: $($U.Title.Text)"
+    Log "Found: $(if ($S.Kind -eq 'search') { $U.Pick.Text } else { $U.Title.Text })"
 })
 
 # Opens the download window at once, so it is clear the shortcut worked; the rest fills in while it is open
-function Show-Dialog {
+function Show-Dialog([switch]$Search) {
     if ($F.Visible) {   # already open: bring it forward (and make sure it really is on screen)
         if (-not [Hotkey]::IsWindowVisible($F.Handle)) { Log 'Download window was open but not on screen'; [void][Hotkey]::ShowWindow($F.Handle, 5) }
         $F.Activate(); return
     }
     $S.Fg = [Hotkey]::GetForegroundWindow()   # the browser, before our window takes its place
-    foreach ($k in 'Url', 'Target', 'Kind', 'Name', 'Len', 'SpDur', 'SpTitle', 'SpArtist', 'SpAlbum', 'Started', 'Meta', 'MetaErr', 'MetaProc', 'Page', 'Wc', 'Found') { $S[$k] = $null }
+    foreach ($k in 'Url', 'Target', 'Kind', 'Name', 'Len', 'SpDur', 'SpTitle', 'SpArtist', 'SpAlbum', 'Started', 'Meta', 'MetaErr', 'MetaProc', 'Page', 'Wc', 'Found', 'Query') { $S[$k] = $null }
+    $S.WantSearch = [bool]$Search
+    $U.Title.Visible = $true; $U.Query.Parent.Visible = $false; $U.Search.Visible = $false; $U.Query.Text = ''
     foreach ($b in $U.Start, $U.End, $U.Name) { $b.Text = '' }
     $U.Type.Value = $C.Format
     $U.VQ.Value = $C.VideoQuality
@@ -1109,7 +1162,7 @@ $Tray = New-Object Windows.Forms.NotifyIcon -Property @{ Visible = $true; Text =
 $Tray.ContextMenuStrip.Font = $Fonts.Base
 $D.Icon = $AppIcon; $F.Icon = $AppIcon
 function Quit-App { Log 'Closing'; $Tray.Visible = $false; [Windows.Forms.Application]::Exit() }
-foreach ($m in ('Download copied link', { Show-Dialog }), ('Downloads', { Show-Downloads }), ('Settings', { Show-Settings }), ('Open download folder', { Open-Dir $C.SaveDir }), ('Exit', { Quit-App })) {
+foreach ($m in ('Download copied link', { Show-Dialog }), ('Search for a song', { Show-Dialog -Search }), ('Downloads', { Show-Downloads }), ('Settings', { Show-Settings }), ('Open download folder', { Open-Dir $C.SaveDir }), ('Exit', { Quit-App })) {
     [void]$Tray.ContextMenuStrip.Items.Add($m[0], $null, $m[1])
 }
 $Tray.Add_BalloonTipClicked({ Show-Downloads })
@@ -1306,11 +1359,33 @@ if ($env:MEDIAGRAB_SELFTEST) {
         }
         Save-Shot $F 'download-spotify'; $F.DialogResult = 'Cancel'; $true }
     Add-Step 'The window closes' 5 { -not $F.Visible }
-    Add-Step 'Press Ctrl+Alt+Y with nothing useful copied' 5 { Copy-Text 'hello'; Show-Downloads; Press $CtrlAltY; $true }
-    Add-Step 'The window explains what to do' 30 {
+    Add-Step 'Press Ctrl+Alt+Y with nothing copied' 5 { [Windows.Forms.Clipboard]::Clear(); Show-Downloads; Press $CtrlAltY; $true }
+    Add-Step 'The window offers a song search' 30 {
         if (-not $F.Visible -or -not (Wait-Idle)) { return $false }
-        Check ($U.Title.Text -eq 'No video or song found') "With no link, the window says: '$($U.Title.Text)' / '$($U.Info.Text)'"
-        Save-Shot $F 'download-no-link'; $F.DialogResult = 'Cancel'; $true }
+        Check ($U.Query.Parent.Visible -and $U.Query.Focused -and $U.Info.Text -like 'No video or song link found*') "With no link, the window offers a search: '$($U.Info.Text)'"
+        Save-Shot $F 'download-search-empty'; $true }
+    Add-Step 'Type a song name and press Enter' 5 { $U.Query.Text = 'Never Gonna Give You Up Rick Astley'; [void]$U.Query.Focus(); Press 0x0D; $true }
+    Add-Step 'Search results appear' 60 {
+        if ($S.Stage -ne 'search' -or -not $S.Query -or -not (Wait-Idle)) { return $false }
+        Check ($S.Query -eq 'Never Gonna Give You Up Rick Astley') "Pressing Enter in the search box searched for '$($S.Query)' (and did not start a download: $(-not $S.Started))"
+        if ($S.Found) {
+            Check ($U.Pick.Visible -and $U.Pick.TextFits() -and $U.Go.Enabled -and $S.Target) "Search results: $($S.Found.Count), chosen '$($U.Pick.Text)', file name '$($S.Name)'"
+            Check ($S.Name -match 'Never Gonna Give You Up') "The file name comes from the chosen song: '$($S.Name)'"
+        } else { Note $false "Search results: none ($($U.Info.Text))" }
+        Save-Shot $F 'download-search'; $F.DialogResult = 'Cancel'; $true }
+    Add-Step 'The window closes' 5 { -not $F.Visible }
+    Add-Step 'Copy a song name and press Ctrl+Alt+Y' 5 { Copy-Text 'Bohemian Rhapsody Queen'; Show-Downloads; Press $CtrlAltY; $true }
+    Add-Step 'The copied name is searched by itself' 60 {
+        if (-not $F.Visible -or $S.Stage -ne 'search' -or -not $S.Query -or -not (Wait-Idle)) { return $false }
+        Check ($U.Query.Text -eq 'Bohemian Rhapsody Queen') "A copied song name is searched right away: '$($U.Query.Text)'"
+        Note ([bool]$S.Found) "Results for the copied name: $(@($S.Found).Count), chosen '$($U.Pick.Text)'"
+        $F.DialogResult = 'Cancel'; $true }
+    Add-Step 'The window closes' 5 { -not $F.Visible }
+    Add-Step 'Click "Search for a song" in the tray menu' 5 { $script:StepAt++; $script:StepStart = Get-Date; $Tray.ContextMenuStrip.Items[1].PerformClick(); $true }
+    Add-Step 'The search opens with an empty box' 15 {
+        if (-not $F.Visible -or $S.Stage -ne 'search') { return $false }
+        Check ($U.Query.Parent.Visible -and -not $U.Query.Text -and [Hotkey]::IsWindowVisible($F.Handle)) "'Search for a song' opens an empty search: '$($U.Info.Text)'"
+        $F.DialogResult = 'Cancel'; $true }
     Add-Step 'The window closes' 5 { -not $F.Visible }
     # the click opens the window and waits until it closes, so move on to the next step first
     Add-Step 'Click "Download copied link" in the tray menu' 5 { Copy-Text $YouTubeLink; $script:StepAt++; $script:StepStart = Get-Date; $Tray.ContextMenuStrip.Items[0].PerformClick(); $true }

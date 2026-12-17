@@ -11,6 +11,7 @@ A small Windows tray app: press a keyboard shortcut while a YouTube video or Spo
 - **Song info and cover art** saved inside the files
 - **Downloads window** with progress bars and a download history; warns before downloading the same thing twice, and shows why a download failed
 - **Clipboard mode:** works with a copied YouTube or Spotify link
+- **Song search:** type a song name (tray menu "Search for a song", or press the shortcut with no link open); a copied song name is searched by itself
 - **Settings window** for every default, plus "Start with Windows"; to change the shortcut, click its box and press the new keys
 - **Modern look** with rounded controls; follows the Windows light or dark mode setting
 - **Self-contained:** downloads [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [ffmpeg](https://ffmpeg.org) once, on first run, and checks yt-dlp for updates at each start. Damaged or half-finished downloads of these tools are detected and fetched again
